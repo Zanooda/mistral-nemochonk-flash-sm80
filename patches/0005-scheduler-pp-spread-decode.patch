@@ -1,0 +1,280 @@
+--- a/vllm/v1/core/sched/scheduler.py	2026-12-17 18:44:48.807882070 +0000
++++ b/vllm/v1/core/sched/scheduler.py	2026-12-17 23:10:35.436295913 +0000
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable, Sequence
+@@ -102,6 +103,47 @@
+ logger = init_logger(__name__)
+ 
+ 
++def _spread_decode_slots() -> int:
++    """Parse ``VLLM_NEMOCHONK_SPREAD_DECODE``: max decodes admitted per step for
++    PP ring spreading. Accepts integer N >= 0 or ``auto`` (8)."""
++    raw = os.getenv("VLLM_NEMOCHONK_SPREAD_DECODE", "")
++    if not raw:
++        return 0
++    if raw.strip().lower() == "auto":
++        return 8
++    try:
++        return max(0, int(raw))
++    except ValueError:
++        logger.warning_once(
++            "VLLM_NEMOCHONK_SPREAD_DECODE=%r is not an integer or 'auto'; ignoring it",
++            raw,
++        )
++        return 0
++
++
++def _spread_decode_adaptive() -> bool:
++    return (
++        os.getenv("VLLM_NEMOCHONK_SPREAD_ADAPTIVE", "1").strip().lower()
++        in ("1", "true", "yes")
++    )
++
++
++def _mixed_prefill_batch_tokens() -> int:
++    raw = os.getenv("VLLM_NEMOCHONK_MIXED_PREFILL_TOKENS", "0").strip()
++    try:
++        return max(0, int(raw)) if raw else 0
++    except ValueError:
++        return 0
++
++
++def _mixed_decode_interleave() -> int:
++    raw = os.getenv("VLLM_NEMOCHONK_MIXED_DECODE_INTERLEAVE", "0").strip()
++    try:
++        return max(0, int(raw)) if raw else 0
++    except ValueError:
++        return 0
++
++
+ class Scheduler(SchedulerInterface):
+     _encoder_cache_epoch: int = 0
+ 
+@@ -432,6 +474,16 @@
+         # Scheduler iteration counter. Drives the PP+async decode-throttle
+         # cadence (`next_decode_eligible_step`).
+         self.current_step = 0
++        # Fair LRU PP decode spreading (VLLM_NEMOCHONK_SPREAD_DECODE) and mixed
++        # text prefill throttling (VLLM_NEMOCHONK_MIXED_PREFILL_TOKENS).
++        self.spread_decode_slots = _spread_decode_slots()
++        self.spread_decode_adaptive = _spread_decode_adaptive()
++        self.mixed_prefill_batch_tokens = _mixed_prefill_batch_tokens()
++        self.mixed_decode_interleave = _mixed_decode_interleave()
++        self._mixed_interleave_ctr = 0
++        self._spread_admitted = 0
++        self._spread_step_cap = 0
++        self._spread_last: dict[str, int] = {}
+         # DP prefill balancing: Flag to track whether the last cadence-aligned
+         # prefill batch fully drained the waiting queue. Prefill throttling
+         # is disabled in this case.
+@@ -799,8 +851,78 @@
+             num_new_tokens = end - num_computed_tokens
+         return max(num_new_tokens, 0)
+ 
++    def _is_spread_decode(self, request: Request) -> bool:
++        """True for a decode step (prompt already computed, not prefill chunk)."""
++        return (
++            not request.is_prefill_chunk
++            and request.num_computed_tokens >= request.num_prompt_tokens
++        )
++
++    def _mm_needs_full_budget(self, request: Request, budget: int) -> bool:
++        """True only when a prefill request's next chunk overlaps an uncomputed
++        multimodal span that cannot fit comfortably within ``budget`` tokens."""
++        if not request.mm_features or self._is_spread_decode(request):
++            return False
++        computed = request.num_computed_tokens
++        for feat in request.mm_features:
++            pos = getattr(feat, "mm_position", None)
++            if pos is None:
++                return True
++            end = pos.offset + pos.length
++            if computed < end and pos.offset < computed + budget:
++                if (end - computed) > max(budget // 2, 1):
++                    return True
++        return False
++
++    def _prepare_spread_decode(self) -> None:
++        """Compute this step's decode admission cap and order running decodes
++        least-recently-served first so PP stages fill evenly without starving
++        late arrivals.
++
++        When adaptive mode is enabled and ``pp_size > 1``, mid-concurrency
++        cohorts (``1 < C < slots * pp_size``, e.g. C=8 at PP=2) cap each step
++        at ``ceil(C / pp_size)`` so all pipeline stages stay occupied instead
++        of fusing all C decodes into a single stage.
++
++        Skipped when a prefill is active/queued, because the prefill pipeline
++        already keeps both PP stages busy and splitting decodes would double ITL.
++        """
++        self._spread_admitted = 0
++        self._spread_step_cap = 0
++        if not self.spread_decode_slots:
++            return
++        if self.waiting or any(not self._is_spread_decode(r) for r in self.running):
++            return
++        decodes = [r for r in self.running if self._is_spread_decode(r)]
++        num_decodes = len(decodes)
++        if num_decodes <= 1:
++            return
++        pp_size = self.parallel_config.pipeline_parallel_size
++        if (
++            self.spread_decode_adaptive
++            and pp_size > 1
++            and num_decodes < self.spread_decode_slots * pp_size
++        ):
++            cap = min(self.spread_decode_slots, -(-num_decodes // pp_size))
++        elif num_decodes > self.spread_decode_slots:
++            cap = self.spread_decode_slots
++        else:
++            return
++        if num_decodes <= cap:
++            return
++        self._spread_step_cap = cap
++        # Decodes first, least-recently-served first. The mixed-prefill sort
++        # later in schedule() is stable and preserves this rotation.
++        self.running.sort(
++            key=lambda r: (
++                not self._is_spread_decode(r),
++                self._spread_last.get(r.request_id, -1),
++            )
++        )
++
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+         self.current_step += 1
++        self._prepare_spread_decode()
+         # NOTE(woosuk) on the scheduling algorithm:
+         # There's no "decoding phase" nor "prefill phase" in the scheduler.
+         # Each request just has the num_computed_tokens and
+@@ -829,6 +951,55 @@
+         spec = self.vllm_config.speculative_config
+         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+         input_budget = self.scheduler_config.max_num_batched_tokens
++        # Always schedule running decodes ahead of prefills under FCFS so an
++        # in-flight chunked prefill can never consume the full token budget
++        # and starve active decode streams sitting behind it.
++        has_live_decode = any(
++            r.num_output_tokens > 0 and self._is_spread_decode(r)
++            for r in self.running
++        )
++        interleave_defer = False
++        if self.policy == SchedulingPolicy.FCFS and has_live_decode:
++            self.running.sort(key=lambda r: not self._is_spread_decode(r))
++            # Bound text-prefill interference once foreground generation is live.
++            # Pure-prefill batches (and requests actively prefilling a large
++            # uncomputed multimodal span in this chunk) stay at full budget.
++            running_prefills = [
++                r for r in self.running if not self._is_spread_decode(r)
++            ]
++            has_prefill_work = bool(self.waiting or running_prefills)
++            if has_prefill_work:
++                mm_candidates = (
++                    running_prefills
++                    if running_prefills
++                    else ([self.waiting[0]] if self.waiting else [])
++                )
++                mm_needs_full = bool(
++                    self.mixed_prefill_batch_tokens
++                    and any(
++                        self._mm_needs_full_budget(r, self.mixed_prefill_batch_tokens)
++                        for r in mm_candidates
++                    )
++                )
++                if not mm_needs_full:
++                    if self.mixed_prefill_batch_tokens:
++                        token_budget = min(
++                            token_budget, self.mixed_prefill_batch_tokens
++                        )
++                    # Interleave pure-decode FULL CUDA-graph steps between mixed
++                    # prefill chunks when an eligible live decode is ready now.
++                    if self.mixed_decode_interleave and self._mixed_interleave_ctr > 0:
++                        has_eligible_live_decode = any(
++                            r.num_output_tokens > 0
++                            and self._is_spread_decode(r)
++                            and self.current_step >= r.next_decode_eligible_step
++                            and not self._needs_no_more_steps(r)
++                            for r in self.running
++                        )
++                        if has_eligible_live_decode:
++                            interleave_defer = True
++        else:
++            self._mixed_interleave_ctr = 0
+         if self._pause_state == PauseState.PAUSED_ALL:
+             # Do not schedule any requests when paused.
+             token_budget = 0
+@@ -858,11 +1029,14 @@
+         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
+         # all prefill compute unless saturated.
+         hold = self.prefill_hold
+-        defer_prefills = (
+-            hold.hold
+-            if hold is not None
+-            else throttle_prefills and not self.prefill_capacity_bound
+-        ) and any(not r.is_prefill_chunk for r in self.running)
++        defer_prefills = interleave_defer or (
++            (
++                hold.hold
++                if hold is not None
++                else throttle_prefills and not self.prefill_capacity_bound
++            )
++            and any(not r.is_prefill_chunk for r in self.running)
++        )
+ 
+         # `long_prefill_token_threshold` exists to stop a long prefill from
+         # starving other requests of the token budget. When it is the only
+@@ -892,6 +1066,16 @@
+                 req_index += 1
+                 continue
+ 
++            if (
++                self._spread_step_cap
++                and self._spread_admitted >= self._spread_step_cap
++                and self._is_spread_decode(request)
++            ):
++                # Keep this PP slot's decode batch thin; skipped decodes are
++                # served on subsequent steps in LRU order.
++                req_index += 1
++                continue
++
+             if defer_prefills and request.is_prefill_chunk:
+                 # DP prefill balancing: defer this in-progress prefill chunk to a
+                 # cadence-aligned step; decodes still run to fill this step.
+@@ -1103,6 +1287,9 @@
+             num_scheduled_tokens[request_id] = num_new_tokens
+             token_budget -= num_new_tokens
+             input_budget -= num_new_tokens + draft_slots
++            if self.spread_decode_slots and self._is_spread_decode(request):
++                self._spread_admitted += 1
++                self._spread_last[request_id] = self.current_step
+             req_index += 1
+             drafts_needed = drafts_needed or not self._drafts_unused(
+                 request, request.num_computed_tokens, num_new_tokens
+@@ -1849,6 +2036,14 @@
+         if not defer_prefills:
+             self.prefill_kv_stopped = stopped_on_kv
+ 
++        if self.mixed_decode_interleave:
++            if interleave_defer:
++                self._mixed_interleave_ctr = max(0, self._mixed_interleave_ctr - 1)
++            elif prefill_scheduled and has_live_decode:
++                self._mixed_interleave_ctr = self.mixed_decode_interleave
++            elif not has_live_decode:
++                self._mixed_interleave_ctr = 0
++
+         self.encoder_cache_manager.restore_unused_evictions(
+             {
+                 mm_hash: size
+@@ -3616,6 +3811,7 @@
+         self.encoder_cache_manager.free(request)
+         self._pending_encoder_input_ids.pop(request.request_id, None)
+         request_id = request.request_id
++        self._spread_last.pop(request_id, None)
+         self.finished_req_ids.add(request_id)
+         if self.finished_req_ids_dict is not None:
+             self.finished_req_ids_dict[request.client_index].add(request_id)

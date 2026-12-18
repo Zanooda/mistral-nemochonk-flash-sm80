@@ -1,0 +1,72 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -13,6 +13,7 @@
+ 
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig
++from vllm.distributed import get_pp_group
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import RowParallelLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -47,6 +48,7 @@
+ from vllm.platforms import current_platform
+ 
+ _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
++_EMBED_WEIGHT_NAMES = ("tok_embeddings.weight", "mm_embeddings.tok_embeddings.weight")
+ 
+ 
+ def map_ml5_mtp_weight_name(
+@@ -54,8 +56,11 @@
+     layer_offset: int,
+     *,
+     latent_moe_shortcut: bool,
++    load_embed_tokens: bool = False,
+ ) -> str | None:
+     """Map a consolidated `mtp_*` checkpoint weight to `MistralLarge5MTP`."""
++    if load_embed_tokens and raw_name in _EMBED_WEIGHT_NAMES:
++        return "model.embed_tokens.weight"
+     if not raw_name.startswith("mtp_"):
+         return None
+     if ".shortcut_moe_" in raw_name and not latent_moe_shortcut:
+@@ -343,6 +348,10 @@
+         self.config = draft_hf_config
+         self.quant_config = draft_quant_config
+         self.layer_offset = layer_offset
++        # Under PP > 1 the target model's embed_tokens lives only on PP rank 0
++        # (PPMissingLayer on the last rank), so the MTP drafter must load its
++        # own TP-sharded copy of tok_embeddings.weight from the checkpoint.
++        self.has_own_embed_tokens = not get_pp_group().is_first_rank
+ 
+         vllm_config.model_config = draft_model_config
+         vllm_config.quant_config = draft_quant_config
+@@ -400,7 +409,9 @@
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+     def is_checkpoint_tensor_used(self, name: str) -> bool:
+-        return name.startswith("mtp_")
++        return name.startswith("mtp_") or (
++            self.has_own_embed_tokens and name in _EMBED_WEIGHT_NAMES
++        )
+ 
+     def _packed_weights_mapper(self) -> WeightsMapper:
+         stacked: dict[str, tuple[str, int | str]] = {}
+@@ -429,10 +440,17 @@
+             self.packed_modules_mapping,
+             mtp_weights,
+             lambda raw_name: map_ml5_mtp_weight_name(
+-                raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
++                raw_name,
++                self.layer_offset,
++                latent_moe_shortcut=latent_shortcut,
++                load_embed_tokens=self.has_own_embed_tokens,
+             ),
+         )
+         loader = AutoWeightsLoader(self)
+         loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
+-        # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
++        # lm_head is always on the last PP rank and shared from the target by
++        # `load_eagle_model`. embed_tokens is shared only when PP rank 0 also
++        # hosts the drafter (PP == 1); otherwise it was loaded above.
++        if self.has_own_embed_tokens:
++            return loaded | {"lm_head.weight"}
+         return loaded | {"model.embed_tokens.weight", "lm_head.weight"}

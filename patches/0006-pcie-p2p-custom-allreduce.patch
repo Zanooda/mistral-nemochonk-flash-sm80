@@ -1,0 +1,124 @@
+--- a/vllm/distributed/device_communicators/custom_all_reduce.py
++++ b/vllm/distributed/device_communicators/custom_all_reduce.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
+ from contextlib import contextmanager
+ from typing import Literal, cast
+ 
+@@ -59,6 +60,33 @@
+         return False
+ 
+ 
++_DEFAULT_PCIE_P2P_CUSTOM_AR_MAX_SIZE = 2 * 1024 * 1024
++
++
++def _allow_pcie_p2p_custom_allreduce() -> bool:
++    return os.getenv("VLLM_PCIE_P2P_CUSTOM_ALLREDUCE", "0").strip().lower() in (
++        "1",
++        "true",
++        "yes",
++    )
++
++
++def _pcie_p2p_custom_ar_max_size() -> int:
++    raw = os.getenv("VLLM_PCIE_P2P_CUSTOM_ALLREDUCE_MAX_SIZE", "").strip()
++    if not raw:
++        return _DEFAULT_PCIE_P2P_CUSTOM_AR_MAX_SIZE
++    try:
++        val = int(raw)
++    except ValueError:
++        logger.warning(
++            "Invalid VLLM_PCIE_P2P_CUSTOM_ALLREDUCE_MAX_SIZE=%r; using %d.",
++            raw,
++            _DEFAULT_PCIE_P2P_CUSTOM_AR_MAX_SIZE,
++        )
++        return _DEFAULT_PCIE_P2P_CUSTOM_AR_MAX_SIZE
++    return val
++
++
+ def _all_ranks_true(group: ProcessGroup, local_value: bool) -> bool:
+     group_value = torch.tensor(int(local_value), dtype=torch.int32, device="cpu")
+     dist.all_reduce(group_value, op=dist.ReduceOp.MIN, group=group)
+@@ -263,26 +291,35 @@
+                 )
+         # device.index is a visible ordinal, not a logical local ID.
+         fully_connected = False
++        physical_device_ids: list[int] = []
++        visible_device_ids: list[int] = []
+         if same_node:
+             physical_device_id = (
+                 current_platform.visible_device_id_to_physical_device_id(device.index)
+             )
+-            tensor = torch.tensor([physical_device_id], dtype=torch.int, device="cpu")
++            tensor = torch.tensor(
++                [physical_device_id, device.index], dtype=torch.int, device="cpu"
++            )
+             gather_list = [
+-                torch.tensor([0], dtype=torch.int, device="cpu")
++                torch.tensor([0, 0], dtype=torch.int, device="cpu")
+                 for _ in range(world_size)
+             ]
+             dist.all_gather(gather_list, tensor, group=self.group)
+-            physical_device_ids = [t.item() for t in gather_list]
++            physical_device_ids = [int(t[0].item()) for t in gather_list]
++            visible_device_ids = [int(t[1].item()) for t in gather_list]
+             assert current_platform.is_cuda_alike()
+             fully_connected = current_platform.is_fully_connected(physical_device_ids)
++        pcie_p2p_override = False
+         if same_node and world_size > 2 and not fully_connected:
+-            logger.warning(
+-                "Custom allreduce is disabled because it's not supported on"
+-                " more than two PCIe-only GPUs. To silence this warning, "
+-                "specify disable_custom_all_reduce=True explicitly."
+-            )
+-            return
++            if _allow_pcie_p2p_custom_allreduce() and current_platform.is_cuda():
++                pcie_p2p_override = True
++            else:
++                logger.warning(
++                    "Custom allreduce is disabled because it's not supported on"
++                    " more than two PCIe-only GPUs. To silence this warning, "
++                    "specify disable_custom_all_reduce=True explicitly."
++                )
++                return
+         # test P2P capability, this checks software/cudaruntime support
+         # this is expensive to compute at the first time
+         # then we cache the result
+@@ -298,6 +335,34 @@
+                 "warning, specify disable_custom_all_reduce=True explicitly."
+             )
+             return
++        if pcie_p2p_override:
++            peer_p2p_ok = all(
++                torch.cuda.can_device_access_peer(device.index, peer_dev)
++                for peer_dev in visible_device_ids
++                if peer_dev != device.index
++            )
++            if not _all_ranks_true(self.group, peer_p2p_ok):
++                logger.warning(
++                    "VLLM_PCIE_P2P_CUSTOM_ALLREDUCE=1 requested, but driver "
++                    "peer access is unavailable across visible_device_ids=%s; "
++                    "disabling CustomAllreduce.",
++                    str(visible_device_ids),
++                )
++                return
++            fully_connected = True
++            pcie_max_size = _pcie_p2p_custom_ar_max_size()
++            if pcie_max_size > 0:
++                max_size = min(max_size, pcie_max_size)
++                max_all_gather_size = min(max_all_gather_size, pcie_max_size)
++                max_reduce_scatter_size = min(max_reduce_scatter_size, pcie_max_size)
++            logger.info_once(
++                "Enabled PCIe BAR1 P2P CustomAllreduce via "
++                "VLLM_PCIE_P2P_CUSTOM_ALLREDUCE=1 (world_size=%d, "
++                "physical_device_ids=%s, max_size=%d bytes).",
++                world_size,
++                str(physical_device_ids),
++                max_size,
++            )
+ 
+         self.disabled = False
+         # Buffers memory are owned by this Python class and passed to C++.

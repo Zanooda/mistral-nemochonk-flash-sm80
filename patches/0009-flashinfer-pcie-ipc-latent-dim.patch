@@ -1,0 +1,84 @@
+--- a/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py	2026-12-17 20:51:47.349392642 +0000
++++ b/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py	2026-12-17 20:53:12.692095078 +0000
+@@ -59,6 +59,7 @@
+         self.rank = dist.get_rank(group)
+         self.workspace: Any | None = None
+         self.hidden_dim = 0
++        self.hidden_dims: tuple[int, ...] = ()
+         self.dtype: torch.dtype | None = None
+ 
+         if not _pcie_ipc_available:
+@@ -114,6 +115,7 @@
+         dtype: torch.dtype,
+         capture_sizes: Sequence[int],
+         tune_cache: Path,
++        extra_hidden_dims: Sequence[int] = (),
+     ) -> None:
+         """Allocate, tune, and prepare the exact graph-capture shapes."""
+         if self.disabled or self.workspace is not None:
+@@ -137,8 +139,14 @@
+             return
+ 
+         self.hidden_dim = int(hidden_dim)
++        dims_list = [self.hidden_dim]
++        for d in extra_hidden_dims:
++            di = int(d)
++            if di > 0 and di not in dims_list:
++                dims_list.append(di)
++        self.hidden_dims = tuple(dims_list)
+         self.dtype = dtype
+-        max_numel = batches[-1] * self.hidden_dim
++        max_numel = batches[-1] * max(self.hidden_dims)
+         workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
+             group=self.group,
+             max_numel=max_numel,
+@@ -154,18 +162,20 @@
+         torch.accelerator.synchronize(self.device)
+         workspace.rebind_stream()
+         workspace.tune(
+-            [self.hidden_dim],
++            list(self.hidden_dims),
+             dtype=dtype,
+             tune_group=self.tune_group,
+         )
+-        workspace.prepare([(batch, self.hidden_dim) for batch in batches], dtype=dtype)
++        workspace.prepare(
++            [(batch, d) for d in self.hidden_dims for batch in batches], dtype=dtype
++        )
+         torch.accelerator.synchronize(self.device)
+         workspace.rebind_stream()
+         logger.info_once(
+-            "Initialized FlashInfer PCIe IPC all-reduce for TP%d, hidden_dim=%d, "
++            "Initialized FlashInfer PCIe IPC all-reduce for TP%d, hidden_dims=%s, "
+             "dtype=%s, max_tokens=%d.",
+             self.world_size,
+-            self.hidden_dim,
++            str(self.hidden_dims),
+             dtype,
+             batches[-1],
+         )
+@@ -178,7 +188,7 @@
+             and inp.is_cuda
+             and inp.is_contiguous()
+             and inp.dim() == 2
+-            and inp.shape[1] == self.hidden_dim
++            and inp.shape[1] in self.hidden_dims
+             and inp.dtype == self.dtype
+             and workspace.supports(inp)
+         )
+@@ -246,9 +256,15 @@
+     base_cache = resolve_flashinfer_autotune_file(worker.model_runner)
+     ranks = "-".join(str(rank) for rank in tp_group.ranks)
+     tune_cache = base_cache.with_name(f"pcie_ipc_allreduce_tp_{ranks}.json")
++    extra_dims: list[int] = []
++    hf_text = getattr(worker.model_config, "hf_text_config", None)
++    moe_latent = getattr(hf_text, "moe_latent_size", None)
++    if isinstance(moe_latent, int) and moe_latent > 0:
++        extra_dims.append(moe_latent)
+     pcie_comm.setup(
+         hidden_dim=worker.model_config.get_hidden_size(),
+         dtype=worker.model_config.dtype,
+         capture_sizes=capture_sizes,
+         tune_cache=tune_cache,
++        extra_hidden_dims=extra_dims,
+     )

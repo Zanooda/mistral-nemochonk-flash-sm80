@@ -1,0 +1,46 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -225,7 +225,7 @@
+ 
+     @classmethod
+     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
+-        return capability.major in (9, 10)
++        return capability.major in (8, 9, 10)
+ 
+     @classmethod
+     def is_sparse(cls) -> bool:
+@@ -469,6 +469,15 @@
+                 "times the DCP size"
+             )
+         self.is_fp8 = kv_cache_dtype == "fp8_ds_mla"
++        if (
++            self.is_fp8
++            and current_platform.is_cuda()
++            and not current_platform.supports_fp8()
++        ):
++            raise NotImplementedError(
++                "SPARSE_MQA fp8_ds_mla KV cache requires FP8 hardware (SM89+); "
++                "use --kv-cache-dtype bfloat16 on SM80."
++            )
+         sm100_kernels = (
+             _sm100_sparse_mqa_kernels()
+             if current_platform.is_cuda()
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -2124,8 +2124,14 @@
+             # halve KV-cache footprint with matching accuracy; pass
+             # --kv-cache-dtype to override.
+             if cache_config.cache_dtype == "auto":
+-                cache_config.cache_dtype = "fp8_ds_mla"
+-                logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
++                if current_platform.is_cuda() and not current_platform.supports_fp8():
++                    cache_config.cache_dtype = "bfloat16"
++                    logger.info_once(
++                        "Using bfloat16 kv-cache for MistralLarge5 DSA on pre-SM89 CUDA"
++                    )
++                else:
++                    cache_config.cache_dtype = "fp8_ds_mla"
++                    logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
+             if not cache_config.user_specified_block_size:
+                 cache_config.block_size = 64
+ 

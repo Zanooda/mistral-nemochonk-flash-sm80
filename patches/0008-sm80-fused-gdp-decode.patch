@@ -1,0 +1,270 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py	2026-12-17 15:33:13.000000000 +0000
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py	2026-12-17 20:53:12.674095134 +0000
+@@ -71,6 +71,7 @@
+     FLA_CHUNK_SIZE,
+     tensor_cache,
+ )
++from vllm.triton_utils import tl, triton
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import (
+     LayerNameType,
+@@ -451,6 +452,216 @@
+     return FLA_CHUNK_SIZE
+ 
+ 
++def _use_fused_gdp_decode_sm80() -> bool:
++    return os.getenv("VLLM_NEMOCHONK_FUSED_GDP_SM80", "0").strip().lower() in (
++        "1",
++        "true",
++        "yes",
++    )
++
++
++@triton.jit
++def _fused_gdp_decode_sm80_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    decay_ptr,
++    beta_logits_ptr,
++    a_log_ptr,
++    dt_bias_ptr,
++    state_ptr,
++    state_idx_ptr,
++    cu_seqlens_ptr,
++    num_acc_ptr,
++    out_ptr,
++    sq_t,
++    sq_h,
++    sk_t,
++    sk_h,
++    sk_u,
++    sv_t,
++    sv_h,
++    sv_u,
++    sd_t,
++    sd_h,
++    sb_t,
++    sb_h,
++    sb_u,
++    ss_slot,
++    ss_h,
++    ss_v,
++    ssi_b,
++    ssi_w,
++    so_t,
++    so_h,
++    scale,
++    decay_lower_bound,
++    HAS_LOWER_BOUND: tl.constexpr,
++    HAS_NUM_ACC: tl.constexpr,
++    H_K: tl.constexpr,
++    H_V: tl.constexpr,
++    NUM_H: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BV: tl.constexpr,
++):
++    """Fused SM80 Gated DeltaProduct (num_householder > 1) recurrent decode.
++
++    Keeps the [BV, K] fp32 recurrent state tile in registers across all tokens in
++    the speculative window and all NUM_H Householder updates per token, fusing
++    log-decay (softplus + clamp), beta sigmoid, Q/K L2 normalization, in-place
++    state updates, and output writes into a single Triton kernel launch.
++    """
++    seq = tl.program_id(0)
++    hv = tl.program_id(1)
++    iv = tl.program_id(2)
++    hk = hv // (H_V // H_K)
++
++    offs_k = tl.arange(0, K)
++    offs_v = iv * BV + tl.arange(0, BV)
++    mask_v = offs_v < V
++
++    t_start = tl.load(cu_seqlens_ptr + seq).to(tl.int64)
++    t_end = tl.load(cu_seqlens_ptr + seq + 1).to(tl.int64)
++    if t_start >= t_end:
++        return
++
++    init_col = (tl.load(num_acc_ptr + seq).to(tl.int64) - 1) if HAS_NUM_ACC else 0
++    init_slot = tl.load(state_idx_ptr + seq * ssi_b + init_col * ssi_w).to(tl.int64)
++    # Match FLA fused_recurrent_gated_delta_rule_fwd_kernel: skip invalid slots
++    # (NULL_BLOCK_ID == 0 or PAD_SLOT_ID == -1).
++    if init_slot <= 0:
++        return
++
++    s_base = state_ptr + init_slot * ss_slot + hv * ss_h
++    S = tl.load(
++        s_base + offs_v[:, None] * ss_v + offs_k[None, :],
++        mask=mask_v[:, None],
++        other=0.0,
++    ).to(tl.float32)
++
++    a_val = tl.exp(tl.load(a_log_ptr + hv).to(tl.float32))
++    dt_b = tl.load(dt_bias_ptr + hv).to(tl.float32)
++
++    for t in range(t_start, t_end):
++        d_raw = tl.load(decay_ptr + t * sd_t + hv * sd_h).to(tl.float32) + dt_b
++        sp = tl.where(d_raw > 20.0, d_raw, tl.log(1.0 + tl.exp(d_raw)))
++        g_val = -a_val * sp
++        if HAS_LOWER_BOUND:
++            g_val = tl.maximum(g_val, decay_lower_bound)
++        S = S * tl.exp(g_val)
++
++        for h in tl.static_range(NUM_H):
++            k_vec = tl.load(
++                k_ptr + t * sk_t + hk * sk_h + h * sk_u + offs_k
++            ).to(tl.float32)
++            k_vec = k_vec / tl.sqrt(tl.sum(k_vec * k_vec, axis=0) + 1e-6)
++
++            v_vec = tl.load(
++                v_ptr + t * sv_t + hv * sv_h + h * sv_u + offs_v,
++                mask=mask_v,
++                other=0.0,
++            ).to(tl.float32)
++            b_val = tl.sigmoid(
++                tl.load(beta_logits_ptr + t * sb_t + hv * sb_h + h * sb_u).to(
++                    tl.float32
++                )
++            )
++
++            v_pred = tl.sum(S * k_vec[None, :], axis=1)
++            delta = (v_vec - v_pred) * b_val
++            S = S + delta[:, None] * k_vec[None, :]
++
++        col = t - t_start
++        dst_slot = tl.load(state_idx_ptr + seq * ssi_b + col * ssi_w).to(tl.int64)
++        if dst_slot > 0:
++            d_base = state_ptr + dst_slot * ss_slot + hv * ss_h
++            tl.store(
++                d_base + offs_v[:, None] * ss_v + offs_k[None, :],
++                S.to(state_ptr.dtype.element_ty),
++                mask=mask_v[:, None],
++            )
++
++        q_vec = tl.load(q_ptr + t * sq_t + hk * sq_h + offs_k).to(tl.float32)
++        q_vec = (q_vec / tl.sqrt(tl.sum(q_vec * q_vec, axis=0) + 1e-6)) * scale
++        o_vec = tl.sum(S * q_vec[None, :], axis=1)
++        tl.store(
++            out_ptr + t * so_t + hv * so_h + offs_v,
++            o_vec.to(out_ptr.dtype.element_ty),
++            mask=mask_v,
++        )
++
++
++def gated_delta_net_decode_sm80(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    decay: torch.Tensor,
++    beta_logits: torch.Tensor,
++    a_log: torch.Tensor,
++    dt_bias: torch.Tensor,
++    decay_lower_bound: float | None,
++    ssm_state: torch.Tensor,
++    state_indices: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    num_accepted_tokens: torch.Tensor | None,
++    output: torch.Tensor,
++) -> None:
++    """In-place fused SM80 GDP recurrent decode (writes `output` and `ssm_state`)."""
++    batch = state_indices.shape[0]
++    _, h_k, k_dim = q.shape
++    h_v = v.shape[1]
++    num_h = k.shape[2]
++    v_dim = v.shape[3]
++    bv = 8
++    grid = (batch, h_v, triton.cdiv(v_dim, bv))
++    _fused_gdp_decode_sm80_kernel[grid](
++        q,
++        k,
++        v,
++        decay,
++        beta_logits,
++        a_log,
++        dt_bias,
++        ssm_state,
++        state_indices,
++        query_start_loc,
++        num_accepted_tokens if num_accepted_tokens is not None else state_indices,
++        output,
++        q.stride(0),
++        q.stride(1),
++        k.stride(0),
++        k.stride(1),
++        k.stride(2),
++        v.stride(0),
++        v.stride(1),
++        v.stride(2),
++        decay.stride(0),
++        decay.stride(1),
++        beta_logits.stride(0),
++        beta_logits.stride(1),
++        beta_logits.stride(2),
++        ssm_state.stride(0),
++        ssm_state.stride(1),
++        ssm_state.stride(2),
++        state_indices.stride(0),
++        state_indices.stride(1),
++        output.stride(0),
++        output.stride(1),
++        k_dim**-0.5,
++        float(decay_lower_bound) if decay_lower_bound is not None else 0.0,
++        HAS_LOWER_BOUND=decay_lower_bound is not None,
++        HAS_NUM_ACC=num_accepted_tokens is not None,
++        H_K=h_k,
++        H_V=h_v,
++        NUM_H=num_h,
++        K=k_dim,
++        V=v_dim,
++        BV=bv,
++        num_warps=2,
++    )
++
++
+ def gated_delta_net_decode(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -1379,6 +1590,42 @@
+                 window_slots,
+             )
+             return
++        if (
++            _use_fused_gdp_decode_sm80()
++            and current_platform.is_cuda()
++            and q.is_cuda
++            and k.shape[2] >= 1
++            and q.shape[-1] in (64, 128)
++            and q.stride(-1) == 1
++            and k.stride(-1) == 1
++            and v.stride(-1) == 1
++            and ssm_state.stride(-1) == 1
++            and output.stride(-1) == 1
++            and not envs.VLLM_BATCH_INVARIANT
++        ):
++            logger.info_once(
++                "Using fused SM80 Triton Gated DeltaProduct decode kernel "
++                "(num_householder=%d, K=%d, V=%d).",
++                k.shape[2],
++                q.shape[-1],
++                v.shape[-1],
++            )
++            gated_delta_net_decode_sm80(
++                q,
++                k,
++                v,
++                decay,
++                beta_logits,
++                self.A_log,
++                self.dt_bias,
++                self.decay_lower_bound,
++                ssm_state,
++                state_indices,
++                query_start_loc,
++                num_accepted_tokens,
++                output,
++            )
++            return
+         g, beta = self._gates(decay, beta_logits)
+         output.copy_(
+             gated_delta_net_decode(

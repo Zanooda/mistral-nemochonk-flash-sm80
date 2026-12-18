@@ -1,0 +1,68 @@
+--- a/vllm/model_executor/layers/fused_moe/router/gate_linear.py	2026-12-17 21:12:57.326319545 +0000
++++ b/vllm/model_executor/layers/fused_moe/router/gate_linear.py	2026-12-17 21:18:52.741035614 +0000
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from functools import cache
+ 
+ import torch
+@@ -21,6 +22,33 @@
+ 
+ logger = init_logger(__name__)
+ 
++_SM80_NATIVE_OPS: object | None = None
++_SM80_NATIVE_OPS_CHECKED = False
++
++
++def _get_sm80_router_gemv():
++    global _SM80_NATIVE_OPS, _SM80_NATIVE_OPS_CHECKED
++    if not _SM80_NATIVE_OPS_CHECKED:
++        _SM80_NATIVE_OPS_CHECKED = True
++        if os.getenv("VLLM_NEMOCHONK_SM80_NATIVE_OPS", "0").strip().lower() in (
++            "1",
++            "true",
++            "yes",
++        ):
++            try:
++                import sm80_nemochonk_ops
++
++                _SM80_NATIVE_OPS = sm80_nemochonk_ops.sm80_fp32_router_gemv
++                logger.info_once(
++                    "Enabled SM80 native CUDA exact FP32 MoE router GEMV."
++                )
++            except Exception as exc:
++                logger.warning_once(
++                    "SM80 native router GEMV unavailable (%s); using cuBLAS SGEMM.",
++                    exc,
++                )
++    return _SM80_NATIVE_OPS
++
+ 
+ @PluggableLayer.register("gate_linear")
+ class GateLinear(ReplicatedLinear):
+@@ -383,6 +411,24 @@
+                 output = torch.mm(x, self.weight.T, out_dtype=torch.float32)
+             return self._return(output)
+ 
++        # Tier 6b: SM80 native exact FP32 router GEMV (1.4-2.8x faster than
++        # cuBLAS ampere_sgemm_32x32_sliced1x4_tn for M<=16, lossless FP32).
++        if (
++            self._router_gemm_no_bias
++            and self.weight.dtype == torch.float32
++            and self.out_dtype == torch.float32
++            and x.is_cuda
++            and x.ndim == 2
++            and 0 < x.shape[0] <= 16
++            and x.shape[1] % 4 == 0
++            and x.dtype in (torch.bfloat16, torch.float32)
++            and not envs.VLLM_BATCH_INVARIANT
++        ):
++            sm80_gemv = _get_sm80_router_gemv()
++            if sm80_gemv is not None:
++                output = sm80_gemv(x.contiguous(), self.weight)
++                return self._return(output)
++
+         # Tier 7: F.linear (ReplicatedLinear)
+         if (
+             self.out_dtype is not None
