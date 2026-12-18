@@ -144,6 +144,24 @@ def _mixed_decode_interleave() -> int:
         return 0
 
 
+def _prefill_fastlane_tokens() -> int:
+    """Uncached-token threshold for short/cached prefill fast-lane admission."""
+    raw = os.getenv("VLLM_NEMOCHONK_PREFILL_FASTLANE_TOKENS", "0").strip()
+    try:
+        return max(0, int(raw)) if raw else 0
+    except ValueError:
+        return 0
+
+
+def _max_concurrent_prefills() -> int:
+    """Max large cold prefills admitted concurrently for fair sharing."""
+    raw = os.getenv("VLLM_NEMOCHONK_MAX_CONCURRENT_PREFILLS", "0").strip()
+    try:
+        return max(0, int(raw)) if raw else 0
+    except ValueError:
+        return 0
+
+
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
 
@@ -480,7 +498,12 @@ class Scheduler(SchedulerInterface):
         self.spread_decode_adaptive = _spread_decode_adaptive()
         self.mixed_prefill_batch_tokens = _mixed_prefill_batch_tokens()
         self.mixed_decode_interleave = _mixed_decode_interleave()
+        self.prefill_fastlane_tokens = _prefill_fastlane_tokens()
+        self.max_concurrent_prefills = _max_concurrent_prefills()
         self._mixed_interleave_ctr = 0
+        self._fastlane_yield_streak = 0
+        self._fair_admit_ctr = 0
+        self._prefill_last: dict[str, int] = {}
         self._spread_admitted = 0
         self._spread_step_cap = 0
         self._spread_last: dict[str, int] = {}
@@ -864,6 +887,10 @@ class Scheduler(SchedulerInterface):
         if not request.mm_features or self._is_spread_decode(request):
             return False
         computed = request.num_computed_tokens
+        if computed == 0 and getattr(
+            getattr(self, "cache_config", None), "enable_prefix_caching", False
+        ):
+            computed = self.kv_cache_manager.get_num_cached_tokens(request)
         for feat in request.mm_features:
             pos = getattr(feat, "mm_position", None)
             if pos is None:
@@ -873,6 +900,55 @@ class Scheduler(SchedulerInterface):
                 if (end - computed) > max(budget // 2, 1):
                     return True
         return False
+
+    def _remaining_prefill_tokens(self, request: Request) -> int:
+        return max(0, request.num_tokens - request.num_computed_tokens)
+
+    def _waiting_uncached_tokens(self, request: Request) -> int:
+        if request.num_computed_tokens > 0:
+            return max(0, request.num_tokens - request.num_computed_tokens)
+        cached = (
+            self.kv_cache_manager.get_num_cached_tokens(request)
+            if self.cache_config.enable_prefix_caching
+            else 0
+        )
+        return max(0, request.num_tokens - cached)
+
+    def _reorder_waiting_fastlane(self, window: int = 64) -> None:
+        """Promote waiting short / high-prefix-cache-hit requests ahead of long
+        cold prefills (SJF within the fast-lane, FCFS preserved for long cold
+        prefills) so a single giant cold prefill cannot head-of-line block
+        short or cached follow-up sessions."""
+        if (
+            not self.prefill_fastlane_tokens
+            or self.policy != SchedulingPolicy.FCFS
+            or len(self.waiting) < 2
+        ):
+            return
+        head = list(itertools.islice(self.waiting, window))
+        slots = [
+            i
+            for i, request in enumerate(head)
+            if request.status == RequestStatus.WAITING
+            and not request.num_computed_tokens
+        ]
+        if len(slots) < 2:
+            return
+        thresh = self.prefill_fastlane_tokens
+        uncached = {i: self._waiting_uncached_tokens(head[i]) for i in slots}
+        fast = sorted((i for i in slots if uncached[i] <= thresh), key=lambda i: (uncached[i], i))
+        if not fast:
+            return
+        slow = [i for i in slots if uncached[i] > thresh]
+        order = fast + slow
+        if order == slots:
+            return
+        reordered = list(head)
+        for slot, source in zip(slots, order):
+            reordered[slot] = head[source]
+        self.waiting.remove_requests(head)
+        for request in reversed(reordered):
+            self.waiting.prepend_request(request)
 
     def _prepare_spread_decode(self) -> None:
         """Compute this step's decode admission cap and order running decodes
@@ -959,21 +1035,74 @@ class Scheduler(SchedulerInterface):
             for r in self.running
         )
         interleave_defer = False
+        # Fast-lane & fair prefill sharing under FCFS:
+        # 1. Promote waiting short / high-cache-hit requests ahead of cold
+        #    mammoths before sizing this step's budget.
+        # 2. Order running requests: decodes first, then short prefills
+        #    (<= fastlane_tokens), then long prefills LRU (round-robin).
+        # 3. Yield running long prefills when a waiting fast-lane request is
+        #    ready (with a 4-step anti-starvation cap), or share budget /
+        #    periodically admit up to max_concurrent_prefills large prefills.
+        if self.policy == SchedulingPolicy.FCFS and self.prefill_fastlane_tokens:
+            self._reorder_waiting_fastlane()
+
+        running_prefills = [
+            r for r in self.running if not self._is_spread_decode(r)
+        ]
+        fastlane_thresh = self.prefill_fastlane_tokens
+        num_active_reqs = len(self.running) + self.num_waiting_for_streaming_input
+        can_admit_waiting = bool(self.waiting) and (
+            num_active_reqs < self.max_num_active_reqs
+        )
+        waiting_head = self.waiting[0] if can_admit_waiting else None
+        waiting_head_ready = (
+            waiting_head is not None
+            and waiting_head.status == RequestStatus.WAITING
+        )
+        waiting_has_fastlane = (
+            bool(fastlane_thresh)
+            and waiting_head_ready
+            and self._waiting_uncached_tokens(waiting_head) <= fastlane_thresh
+        )
+        yield_long_for_fastlane = (
+            self.policy == SchedulingPolicy.FCFS
+            and waiting_has_fastlane
+            and bool(running_prefills)
+            and self._fastlane_yield_streak < 4
+        )
+        want_concurrent_admit = (
+            self.policy == SchedulingPolicy.FCFS
+            and self.max_concurrent_prefills > 1
+            and waiting_head_ready
+            and not waiting_has_fastlane
+            and bool(running_prefills)
+            and len(running_prefills) < self.max_concurrent_prefills
+        )
+
+        if self.policy == SchedulingPolicy.FCFS and (
+            has_live_decode or len(running_prefills) >= 2 or fastlane_thresh
+        ):
+            def _running_sort_key(r: Request) -> tuple[int, int]:
+                if self._is_spread_decode(r):
+                    return (0, 0)
+                if fastlane_thresh and self._remaining_prefill_tokens(r) <= fastlane_thresh:
+                    return (1, self._prefill_last.get(r.request_id, -1))
+                return (2, self._prefill_last.get(r.request_id, -1))
+
+            self.running.sort(key=_running_sort_key)
+
         if self.policy == SchedulingPolicy.FCFS and has_live_decode:
-            self.running.sort(key=lambda r: not self._is_spread_decode(r))
             # Bound text-prefill interference once foreground generation is live.
             # Pure-prefill batches (and requests actively prefilling a large
             # uncomputed multimodal span in this chunk) stay at full budget.
-            running_prefills = [
-                r for r in self.running if not self._is_spread_decode(r)
-            ]
             has_prefill_work = bool(self.waiting or running_prefills)
             if has_prefill_work:
-                mm_candidates = (
-                    running_prefills
-                    if running_prefills
-                    else ([self.waiting[0]] if self.waiting else [])
-                )
+                if yield_long_for_fastlane and waiting_head is not None:
+                    mm_candidates = [waiting_head]
+                elif running_prefills:
+                    mm_candidates = running_prefills
+                else:
+                    mm_candidates = [self.waiting[0]] if self.waiting else []
                 mm_needs_full = bool(
                     self.mixed_prefill_batch_tokens
                     and any(
@@ -1000,6 +1129,60 @@ class Scheduler(SchedulerInterface):
                             interleave_defer = True
         else:
             self._mixed_interleave_ctr = 0
+
+        # Compute fair-share cap / periodic yield for concurrent large prefills.
+        # Never cap below block_size when Mamba block alignment is active (would
+        # clip intermediate chunks to 0); in tight mixed budgets (< 2*block_size)
+        # use periodic 1-step yield to admit into running, then LRU round-robin.
+        yield_long_for_fair_admit = False
+        fair_prefill_cap = 0
+        if want_concurrent_admit and not interleave_defer:
+            min_chunk = (
+                self.cache_config.block_size
+                if self.need_mamba_block_aligned_split
+                else 256
+            )
+            if token_budget >= 2 * min_chunk:
+                target_prefills = min(
+                    self.max_concurrent_prefills,
+                    len(running_prefills) + len(self.waiting),
+                )
+                raw_share = max(min_chunk, token_budget // max(target_prefills, 2))
+                fair_prefill_cap = (
+                    (raw_share // min_chunk) * min_chunk
+                    if self.need_mamba_block_aligned_split
+                    else raw_share
+                )
+            elif self._fair_admit_ctr >= 3:
+                yield_long_for_fair_admit = True
+                # If the waiting large prefill is multimodal, lift mixed cap so
+                # its encoder inputs fit cleanly on admission.
+                if (
+                    waiting_head is not None
+                    and self.mixed_prefill_batch_tokens
+                    and self._mm_needs_full_budget(
+                        waiting_head, self.mixed_prefill_batch_tokens
+                    )
+                ):
+                    token_budget = self.max_num_scheduled_tokens
+        elif (
+            self.policy == SchedulingPolicy.FCFS
+            and self.max_concurrent_prefills > 1
+            and len(running_prefills) >= 2
+            and not interleave_defer
+        ):
+            min_chunk = (
+                self.cache_config.block_size
+                if self.need_mamba_block_aligned_split
+                else 256
+            )
+            if token_budget >= 2 * min_chunk:
+                raw_share = max(min_chunk, token_budget // len(running_prefills))
+                fair_prefill_cap = (
+                    (raw_share // min_chunk) * min_chunk
+                    if self.need_mamba_block_aligned_split
+                    else raw_share
+                )
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
@@ -1047,6 +1230,7 @@ class Scheduler(SchedulerInterface):
         )
 
         # First, schedule the RUNNING requests.
+        long_prefill_yielded = False
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -1082,6 +1266,20 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            if (
+                (yield_long_for_fastlane or yield_long_for_fair_admit)
+                and not self._is_spread_decode(request)
+                and (
+                    not fastlane_thresh
+                    or self._remaining_prefill_tokens(request) > fastlane_thresh
+                )
+            ):
+                # Yield this running giant prefill for one step so the waiting
+                # loop can admit short/cached fast-lane or concurrent prefills.
+                long_prefill_yielded = True
+                req_index += 1
+                continue
+
             if self._ec_transfer_pending(
                 request, request.num_computed_tokens - request.num_output_placeholders
             ):
@@ -1095,6 +1293,16 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
+            if (
+                fair_prefill_cap > 0
+                and not self._is_spread_decode(request)
+                and num_new_tokens > fair_prefill_cap
+                and (
+                    not fastlane_thresh
+                    or self._remaining_prefill_tokens(request) > fastlane_thresh
+                )
+            ):
+                num_new_tokens = fair_prefill_cap
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1290,6 +1498,8 @@ class Scheduler(SchedulerInterface):
             if self.spread_decode_slots and self._is_spread_decode(request):
                 self._spread_admitted += 1
                 self._spread_last[request_id] = self.current_step
+            elif not self._is_spread_decode(request):
+                self._prefill_last[request_id] = self.current_step
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
@@ -2043,6 +2253,20 @@ class Scheduler(SchedulerInterface):
                 self._mixed_interleave_ctr = self.mixed_decode_interleave
             elif not has_live_decode:
                 self._mixed_interleave_ctr = 0
+
+        if not defer_prefills:
+            if yield_long_for_fastlane and long_prefill_yielded:
+                self._fastlane_yield_streak += 1
+            else:
+                self._fastlane_yield_streak = 0
+            if yield_long_for_fair_admit and scheduled_new_reqs:
+                self._fair_admit_ctr = 0
+            elif want_concurrent_admit and prefill_scheduled:
+                self._fair_admit_ctr += 1
+            elif not want_concurrent_admit:
+                self._fair_admit_ctr = 0
+            for req in scheduled_new_reqs:
+                self._prefill_last[req.request_id] = self.current_step
 
         self.encoder_cache_manager.restore_unused_evictions(
             {
@@ -3812,6 +4036,7 @@ class Scheduler(SchedulerInterface):
         self._pending_encoder_input_ids.pop(request.request_id, None)
         request_id = request.request_id
         self._spread_last.pop(request_id, None)
+        self._prefill_last.pop(request_id, None)
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)

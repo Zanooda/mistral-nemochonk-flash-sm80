@@ -347,3 +347,69 @@ def test_pcie_p2p_custom_allreduce_helpers(monkeypatch):
     assert _pcie_p2p_custom_ar_max_size() == 4194304
 
 
+def test_scheduler_prefill_fastlane_and_fair_sharing(monkeypatch):
+    from vllm.v1.core.sched.request_queue import FCFSRequestQueue
+    from vllm.v1.core.sched.scheduler import (
+        Scheduler,
+        SchedulingPolicy,
+        _max_concurrent_prefills,
+        _prefill_fastlane_tokens,
+    )
+    from vllm.v1.request import RequestStatus
+
+    monkeypatch.setenv("VLLM_NEMOCHONK_PREFILL_FASTLANE_TOKENS", "2048")
+    monkeypatch.setenv("VLLM_NEMOCHONK_MAX_CONCURRENT_PREFILLS", "4")
+    assert _prefill_fastlane_tokens() == 2048
+    assert _max_concurrent_prefills() == 4
+
+    class _Req:
+        def __init__(self, rid, num_tokens, cached=0, computed=0, mm_len=0):
+            self.request_id = rid
+            self.num_tokens = num_tokens
+            self.num_prompt_tokens = num_tokens
+            self.num_computed_tokens = computed
+            self.is_prefill_chunk = computed < num_tokens
+            self.status = RequestStatus.WAITING if computed == 0 else RequestStatus.RUNNING
+            self._cached = cached
+            self.mm_features = (
+                [SimpleNamespace(mm_position=SimpleNamespace(offset=0, length=mm_len))]
+                if mm_len
+                else []
+            )
+
+    def mk(rid, num_tokens, cached=0, computed=0, mm_len=0):
+        return _Req(rid, num_tokens, cached, computed, mm_len)
+
+    sched = SimpleNamespace(
+        policy=SchedulingPolicy.FCFS,
+        prefill_fastlane_tokens=2048,
+        max_concurrent_prefills=4,
+        cache_config=SimpleNamespace(enable_prefix_caching=True, block_size=320),
+        kv_cache_manager=SimpleNamespace(get_num_cached_tokens=lambda r: r._cached),
+        waiting=FCFSRequestQueue(),
+        _is_spread_decode=lambda r: Scheduler._is_spread_decode(None, r),
+    )
+    sched._waiting_uncached_tokens = lambda r: Scheduler._waiting_uncached_tokens(sched, r)
+
+    for r in (
+        mk("cold_200k", 200_000, cached=0),
+        mk("cold_150k", 150_000, cached=0),
+        mk("cached_100k", 100_000, cached=99_800),
+        mk("short_500", 500, cached=0),
+    ):
+        sched.waiting.add_request(r)
+
+    Scheduler._reorder_waiting_fastlane(sched)
+    assert [r.request_id for r in sched.waiting] == [
+        "cached_100k",
+        "short_500",
+        "cold_200k",
+        "cold_150k",
+    ]
+
+    # Cached image in waiting should NOT trigger full-budget lift; uncached should
+    assert Scheduler._mm_needs_full_budget(sched, mk("mm_hit", 5000, cached=4500, mm_len=1024), 512) is False
+    assert Scheduler._mm_needs_full_budget(sched, mk("mm_miss", 5000, cached=0, mm_len=1024), 512) is True
+
+
+
